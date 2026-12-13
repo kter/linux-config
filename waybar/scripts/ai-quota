@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit Claude Code or Codex quota information for Waybar."""
+"""Emit Claude Code, Codex or Antigravity (agy) quota information for Waybar."""
 
 import argparse
 import datetime as dt
@@ -307,6 +307,70 @@ def fetch_codex_app_server(timeout: float = 10) -> dict[str, Any]:
     }
 
 
+def agy_binary() -> str:
+    """Find agy even when Waybar runs with a minimal PATH."""
+    found = shutil.which("agy")
+    if found:
+        return found
+    candidate = home_path(".local", "bin", "agy")
+    if os.access(candidate, os.X_OK):
+        return str(candidate)
+    raise QuotaError("agy コマンドが見つかりません")
+
+
+def agy_window(bucket: dict[str, Any]) -> dict[str, Any]:
+    try:
+        used = (1.0 - float(bucket["remaining_fraction"])) * 100
+    except (KeyError, TypeError, ValueError) as error:
+        raise QuotaError("クォータ情報が不正です") from error
+    # 使い始めていない枠には reset_time が付かない。
+    reset = bucket.get("reset_time")
+    return {"used": max(0.0, used), "resets_at": parse_iso8601(reset) if reset else None}
+
+
+def fetch_agy(timeout: float = 15) -> dict[str, Any]:
+    """Read quota groups from `agy usage --json`."""
+    try:
+        completed = subprocess.run(
+            [agy_binary(), "usage", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise QuotaError(f"タイムアウト（{int(timeout)} 秒）") from error
+    except OSError as error:
+        raise QuotaError("agy コマンドを起動できません") from error
+    try:
+        parsed = json.loads(completed.stdout)
+    except json.JSONDecodeError as error:
+        raise QuotaError(f"agy usage の出力が不正です (exit {completed.returncode})") from error
+    if not isinstance(parsed, dict) or parsed.get("status") != "SUCCESS":
+        raise QuotaError("agy usage が失敗しました")
+    try:
+        raw_groups = parsed["command"]["data"]["groups"]
+    except (KeyError, TypeError) as error:
+        raise QuotaError("groups が見つかりません") from error
+    groups = []
+    for group in raw_groups if isinstance(raw_groups, list) else []:
+        if not isinstance(group, dict):
+            continue
+        windows = {}
+        for bucket in group.get("buckets") or []:
+            if isinstance(bucket, dict) and bucket.get("window") in ("5h", "weekly"):
+                windows[bucket["window"]] = agy_window(bucket)
+        if "5h" in windows and "weekly" in windows:
+            groups.append({
+                "name": str(group.get("name", "?")),
+                "five": windows["5h"],
+                "seven": windows["weekly"],
+            })
+    if not groups:
+        raise QuotaError("クォータ情報が見つかりません")
+    return {"target": "agy", "fetched_at": time.time(), "groups": groups}
+
+
 def fetch_codex() -> dict[str, Any]:
     try:
         return fetch_codex_app_server()
@@ -401,10 +465,14 @@ def local_reset_text(reset_at: float) -> str:
 
 
 ICON_QUOTA = "\uf3fd"
-TITLES = {"claude": "Claude Code", "codex": "Codex"}
+TITLES = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity"}
+PREFIXES = {"claude": "CC", "codex": "CX", "agy": "AG"}
+TARGETS = tuple(TITLES)
 
 
 def reset_text(quota: dict[str, Any], unknown: bool = False) -> str:
+    if quota.get("resets_at") is None:
+        return "未使用"
     reset_at = float(quota["resets_at"])
     if unknown:
         return f"不明 ({local_reset_text(reset_at)})"
@@ -438,7 +506,7 @@ def output_for(target: str, data: dict[str, Any], cache_age: float | None = None
         values.append(float(five["used"]))
     highest = max(values)
     state = "critical" if highest >= 90 else "warning" if highest >= 70 else ""
-    prefix = "CC" if target == "claude" else "CX"
+    prefix = PREFIXES[target]
     five_text = "--%" if primary_unknown else usage_text(five.get("used"))
     seven_text = "--%" if weekly_unknown else usage_text(seven.get("used"))
 
@@ -469,8 +537,56 @@ def output_for(target: str, data: dict[str, Any], cache_age: float | None = None
     return {"text": f"{prefix} {five_text}/{seven_text}", "tooltip": tip, "class": state}
 
 
+def output_for_agy(data: dict[str, Any], cache_age: float | None = None) -> dict[str, str]:
+    groups = data["groups"]
+    for group in groups:
+        for key in ("five", "seven"):
+            reset = group[key].get("resets_at")
+            # リセット時刻を過ぎた枠は、記録時の使用率ではなく満タンとみなす。
+            if reset is not None and float(reset) < time.time():
+                group[key] = {"used": 0.0, "resets_at": None}
+    highest = max(float(g[k]["used"]) for g in groups for k in ("five", "seven"))
+    state = "critical" if highest >= 90 else "warning" if highest >= 70 else ""
+    # バーには先頭のグループ（Gemini）を出し、他のグループはツールチップで見せる。
+    main_group = groups[0]
+    text = f"{PREFIXES['agy']} {usage_text(main_group['five']['used'])}/{usage_text(main_group['seven']['used'])}"
+    others = [g for g in groups[1:] if max(g["five"]["used"], g["seven"]["used"]) >= 70]
+    if others:
+        text += " !"
+
+    subtitle = {"critical": "nearly out", "warning": "running low"}.get(state, "plenty left")
+    accent = {"critical": tooltip.CRITICAL, "warning": tooltip.WARN}.get(state, tooltip.ACCENT)
+    blocks: list[str | None] = [tooltip.header(ICON_QUOTA, TITLES["agy"], subtitle, accent)]
+    all_rows = [
+        [("5h", usage_text(g["five"]["used"])), ("Reset", reset_text(g["five"]))] for g in groups
+    ] + [
+        [("7d", usage_text(g["seven"]["used"])), ("Reset", reset_text(g["seven"]))] for g in groups
+    ]
+    size = tooltip.grid_width(all_rows) - 3
+    for group in groups:
+        rows = [
+            [("5h", usage_text(group["five"]["used"])), ("Reset", reset_text(group["five"]))],
+            [("7d", usage_text(group["seven"]["used"])), ("Reset", reset_text(group["seven"]))],
+        ]
+        blocks += [
+            tooltip.section(group["name"]),
+            tooltip.grid(rows),
+            meter_line("5h", group["five"], False, size),
+            meter_line("7d", group["seven"], False, size),
+        ]
+    if cache_age is not None:
+        blocks += [tooltip.rule(tooltip.grid_width(all_rows)), tooltip.notes(f"キャッシュ: {elapsed_text(cache_age)}の値")]
+    return {"text": text, "tooltip": tooltip.join(*blocks), "class": state}
+
+
+def render(target: str, data: dict[str, Any], cache_age: float | None = None) -> dict[str, str]:
+    if target == "agy":
+        return output_for_agy(data, cache_age)
+    return output_for(target, data, cache_age)
+
+
 def failure_output(target: str, reason: str) -> dict[str, str]:
-    prefix = "CC" if target == "claude" else "CX"
+    prefix = PREFIXES[target]
     tip = tooltip.join(
         tooltip.header(ICON_QUOTA, TITLES[target], "unavailable", tooltip.CRITICAL),
         tooltip.notes(f"取得失敗: {reason}"),
@@ -484,7 +600,7 @@ def parse_target() -> str:
             raise ValueError(message)
 
     parser = TargetParser(add_help=False)
-    parser.add_argument("--target", choices=("claude", "codex"), required=True)
+    parser.add_argument("--target", choices=TARGETS, required=True)
     return parser.parse_args().target
 
 
@@ -493,8 +609,8 @@ def fallback_target() -> str:
     try:
         arguments = sys.argv[1:]
         target_index = arguments.index("--target")
-        if arguments[target_index + 1] == "codex":
-            return "codex"
+        if arguments[target_index + 1] in TARGETS:
+            return arguments[target_index + 1]
     except BaseException:
         pass
     return "claude"
@@ -503,14 +619,15 @@ def fallback_target() -> str:
 def main() -> None:
     target = parse_target()
     try:
-        data = fetch_claude() if target == "claude" else fetch_codex()
+        fetchers = {"claude": fetch_claude, "codex": fetch_codex, "agy": fetch_agy}
+        data = fetchers[target]()
         save_cache(target, data)
-        output = output_for(target, data)
+        output = render(target, data)
     except Exception as error:
         cached, age = load_fresh_cache(target)
         if cached is not None:
             try:
-                output = output_for(target, cached, age)
+                output = render(target, cached, age)
             except Exception as cache_error:
                 output = failure_output(target, f"キャッシュの表示に失敗: {type(cache_error).__name__}")
         else:

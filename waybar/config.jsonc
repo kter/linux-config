@@ -18,6 +18,7 @@
         "custom/presence",
         "custom/claude-quota",
         "custom/codex-quota",
+        "custom/agy-quota",
         "custom/cpu",
         "custom/memory",
         "custom/temperature",
@@ -106,6 +107,14 @@
         "interval": 30,
         "signal": 9,
         "on-click": "pkill -RTMIN+9 waybar"
+    },
+
+    "custom/agy-quota": {
+        "exec": "$HOME/.config/waybar/scripts/ai-quota --target agy",
+        "return-type": "json",
+        "interval": 120,
+        "signal": 13,
+        "on-click": "pkill -RTMIN+13 waybar"
     },
 
     "custom/cpu": {
