@@ -204,6 +204,12 @@ bindsym $mod+l exec swaylock -f -p -c 000000
 # ロック中は実行されない（＝一番効いてほしい場面で無反応になる）ので必須。
 bindsym --locked $mod+Shift+p exec swaymsg "output * dpms on"
 
+# 蓋を閉じたら内蔵パネルだけ消す。nosleep.sh でサスペンドを止めている間も
+# 画面は消えるようにするため（消灯をサスペンド任せにしない）。
+# --reload は設定再読み込み時に現在の蓋の状態を反映させるため。
+bindswitch --locked --reload lid:on output eDP-1 dpms off
+bindswitch --locked --reload lid:off output eDP-1 dpms on
+
 # スクリーンロック・画面オフ（自動）
 # after-resume が無いと、dpms off のままサスペンドした場合に復帰後も
 # sway が「出力は off」と信じ続け、蓋を開け閉めしても画面が戻らない。
