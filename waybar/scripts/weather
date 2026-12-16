@@ -2,7 +2,12 @@
 """Emit current weather and temperature for Waybar.
 
 位置は IP ジオロケーションで推定し（誤差は概ね 25km）、天気は Open-Meteo から
-取得する。どちらも API キー不要。取得に失敗した場合は直前の成功値を
+取得する。どちらも API キー不要。
+
+海外のローミング SIM は通信を発行元の国から出すので、IP 測位はその国を指す
+（香港の SIM なら日本にいても Hong Kong）。モデムが登録している網の MCC と
+IP 測位の国が食い違うときは IP 測位を捨て、最後に正しい国で取れた位置を使う。
+それも無ければ既定の地点（WAYBAR_WEATHER_DEFAULT_LATLON、未設定なら東京駅）を使う。取得に失敗した場合は直前の成功値を
 `stale` クラス付きで出し続け、バーの幅が動かないようにする。
 
 ツールチップには今後12時間の雨量を棒グラフで出す。Yahoo! 気象情報 API の
@@ -16,6 +21,7 @@ import html
 import json
 import math
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -44,6 +50,21 @@ USER_AGENT = "waybar-weather/1.0"
 IPINFO_URL = "https://ipinfo.io/json"
 # 座標だけで良い場合のフォールバック（HTTPS）。
 BEACONDB_URL = "https://api.beacondb.net/v1/geolocate"
+
+# モデムの網と IP 測位の国が食い違うときの最後の砦。
+DEFAULT_LATLON = (35.6812, 139.7671)
+DEFAULT_PLACE = "Tokyo"
+MMCLI_TIMEOUT = 3
+# 網の MCC -> ipinfo.io の country（ISO 3166-1 alpha-2）。
+# 表に無い MCC のときは比べられないので、IP 測位をそのまま信じる。
+MCC_COUNTRY = {
+    "440": "JP", "441": "JP",
+    "454": "HK", "455": "MO", "460": "CN", "466": "TW", "450": "KR",
+    "310": "US", "311": "US", "312": "US", "313": "US", "314": "US", "315": "US", "316": "US",
+    "234": "GB", "235": "GB", "208": "FR", "262": "DE", "222": "IT", "214": "ES",
+    "505": "AU", "530": "NZ", "302": "CA", "520": "TH", "525": "SG", "502": "MY",
+    "510": "ID", "515": "PH", "452": "VN", "404": "IN", "405": "IN",
+}
 
 OPEN_METEO_URL = (
     "https://api.open-meteo.com/v1/forecast"
@@ -182,6 +203,44 @@ def fetch_json(url: str, data: bytes | None = None) -> dict[str, Any]:
     return parsed
 
 
+def mmcli(*args: str) -> dict[str, Any] | None:
+    try:
+        out = subprocess.run(
+            ["mmcli", "-J", *args], capture_output=True, text=True,
+            timeout=MMCLI_TIMEOUT, check=True,
+        ).stdout
+        parsed = json.loads(out)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def modem_country() -> str | None:
+    """モデムが登録している網の国。モデムが無い・未登録・表に無い MCC なら None。"""
+    paths = (mmcli("-L") or {}).get("modem-list") or []
+    if not paths:
+        return None
+    gpp = ((mmcli("-m", str(paths[0])) or {}).get("modem") or {}).get("3gpp") or {}
+    if gpp.get("registration-state") not in ("home", "roaming"):
+        return None
+    code = str(gpp.get("operator-code") or "")
+    return MCC_COUNTRY.get(code[:3])
+
+
+def default_location() -> dict[str, Any]:
+    lat, lon = DEFAULT_LATLON
+    place = DEFAULT_PLACE
+    override = os.environ.get("WAYBAR_WEATHER_DEFAULT_LATLON")
+    if override:
+        try:
+            lat_text, lon_text = override.split(",", 1)
+            lat, lon = float(lat_text), float(lon_text)
+            place = os.environ.get("WAYBAR_WEATHER_DEFAULT_PLACE", "")
+        except ValueError as error:
+            raise WeatherError("WAYBAR_WEATHER_DEFAULT_LATLON の形式は lat,lon です") from error
+    return {"lat": lat, "lon": lon, "place": place, "country": None, "fetched_at": time.time()}
+
+
 def locate_by_ip() -> dict[str, Any]:
     payload = fetch_json(IPINFO_URL)
     try:
@@ -191,7 +250,8 @@ def locate_by_ip() -> dict[str, Any]:
     except (KeyError, TypeError, ValueError) as error:
         raise WeatherError("IP 測位の座標が不正です") from error
     place = payload.get("city") or payload.get("region") or ""
-    return {"lat": lat, "lon": lon, "place": str(place), "fetched_at": time.time()}
+    country = str(payload.get("country") or "") or None
+    return {"lat": lat, "lon": lon, "place": str(place), "country": country, "fetched_at": time.time()}
 
 
 def locate_by_beacondb() -> dict[str, Any]:
@@ -204,11 +264,14 @@ def locate_by_beacondb() -> dict[str, Any]:
         lon = float(location["lng"])
     except (KeyError, TypeError, ValueError) as error:
         raise WeatherError("フォールバック測位の座標が不正です") from error
-    return {"lat": lat, "lon": lon, "place": "", "fetched_at": time.time()}
+    return {"lat": lat, "lon": lon, "place": "", "country": None, "fetched_at": time.time()}
 
 
 def resolve_location() -> dict[str, Any]:
-    """座標を決める。環境変数 > 1時間キャッシュ > IP 測位 > 古いキャッシュ。"""
+    """座標を決める。環境変数 > 1時間キャッシュ > IP 測位 > 古いキャッシュ > 既定の地点。
+
+    モデムの網の国が分かるときは、国が合わない IP 測位とキャッシュを使わない。
+    """
     override = os.environ.get("WAYBAR_WEATHER_LATLON")
     if override:
         try:
@@ -222,21 +285,49 @@ def resolve_location() -> dict[str, Any]:
         except ValueError as error:
             raise WeatherError("WAYBAR_WEATHER_LATLON の形式は lat,lon です") from error
 
+    expected = modem_country()
+
+    def plausible(location: dict[str, Any]) -> bool:
+        # 国の分からない位置（BeaconDB、既定の地点）は比べようがないので通す。
+        country = location.get("country")
+        return expected is None or country is None or country == expected
+
     cached = read_cache("location.json")
+    # 国を記録していなかった頃のキャッシュは、比べられる状況では信じない。
+    if cached and expected is not None and "country" not in cached:
+        cached = None
+    if cached and not plausible(cached):
+        cached = None
     if cached and time.time() - float(cached.get("fetched_at") or 0) < LOCATION_MAX_AGE:
         return cached
 
-    for locate in (locate_by_ip, locate_by_beacondb):
+    try:
+        location = locate_by_ip()
+    except WeatherError:
+        location = None
+    if location is None and expected is None:
+        # BeaconDB は considerIp で同じ IP を見るので、国が食い違う状況では頼らない。
         try:
-            location = locate()
+            location = locate_by_beacondb()
         except WeatherError:
-            continue
+            location = None
+    if location is not None and plausible(location):
         write_cache("location.json", location)
         return location
 
     if cached:
         # 期限切れでも、座標が無いより遥かにましだ。
+        if location is not None:
+            # 食い違いのたびに測位し直さないよう、期限だけ延ばす。
+            cached = {**cached, "fetched_at": time.time()}
+            write_cache("location.json", cached)
         return cached
+    if location is not None or expected is not None:
+        # IP 測位が別の国を指した（ローミング SIM など）。正しい国の座標が手元に無い。
+        fallback = default_location()
+        fallback["country"] = expected
+        write_cache("location.json", fallback)
+        return fallback
     raise WeatherError("現在位置を特定できません")
 
 
