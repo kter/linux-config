@@ -23,6 +23,9 @@
 !/claude/statusline.py
 !/NetworkManager/
 !/NetworkManager/**
+!/systemd/
+!/systemd/user/
+!/systemd/user/captive-portal-open.service
 !/.githooks/
 !/.githooks/**
 !/.github/

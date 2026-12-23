@@ -1,0 +1,12 @@
+[Unit]
+Description=Open the login page when a captive portal is detected
+PartOf=sway-session.target
+After=sway-session.target
+
+[Service]
+ExecStart=%h/bin/captive-portal-open
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=sway-session.target
